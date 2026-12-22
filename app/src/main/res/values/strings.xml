@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">SunGrab</string>
+    <string name="notification_channel_downloads">Active Downloads</string>
+    <string name="notification_channel_downloads_desc">Progress and controls for ongoing SunGrab media downloads</string>
+    <string name="notification_channel_updates">Engine Updates</string>
+    <string name="notification_channel_updates_desc">Notifications when a compatible yt-dlp engine update is available</string>
+    <string name="content_desc_sungrab_logo">SunGrab panda downloader logo</string>
+    <string name="content_desc_nav_home">Home</string>
+    <string name="content_desc_nav_playlist">Playlist</string>
+    <string name="content_desc_nav_history">History</string>
+    <string name="content_desc_nav_settings">Settings</string>
+    <string name="content_desc_nav_help">Help and Report</string>
+    <string name="content_desc_paste_url">Paste URL from clipboard</string>
+    <string name="content_desc_clear_url">Clear URL input</string>
+    <string name="content_desc_expand_thumbnail">Expand media thumbnail</string>
+    <string name="content_desc_open_source">Open original source URL</string>
+    <string name="content_desc_pause_download">Pause download</string>
+    <string name="content_desc_resume_download">Resume download</string>
+    <string name="content_desc_cancel_download">Cancel download</string>
+    <string name="content_desc_retry_download">Retry download</string>
+    <string name="content_desc_share_file">Share downloaded file</string>
+    <string name="content_desc_open_file">Open downloaded file</string>
+    <string name="content_desc_delete_entry">Delete entry</string>
+</resources>

@@ -1,0 +1,54 @@
+name: Build and publish SunGrab APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK components
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Create debug signing key
+        run: >-
+          keytool -genkeypair -v
+          -keystore debug.keystore
+          -storepass android
+          -alias androiddebugkey
+          -keypass android
+          -dname "CN=Android Debug,O=Android,C=US"
+          -keyalg RSA
+          -keysize 2048
+          -validity 10000
+
+      - name: Build universal APK
+        run: |
+          ./gradlew --no-daemon :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk sungrab-universal-version1.0.0.apk
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.0.0 sungrab-universal-version1.0.0.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "SunGrab 1.0.0" \
+            --generate-notes

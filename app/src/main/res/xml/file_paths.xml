@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <files-path name="sungrab_downloads" path="downloads/" />
+    <external-files-path name="sungrab_ext_downloads" path="Download/SunGrab/" />
+    <external-files-path name="sungrab_ext_root" path="." />
+    <cache-path name="sungrab_cache" path="." />
+</paths>

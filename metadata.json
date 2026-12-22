@@ -1,0 +1,6 @@
+{
+  "name": "SunGrab",
+  "description": "Universal on-device video, audio, playlist, subtitle, and transcript downloader by CodeSun.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
