@@ -42,13 +42,14 @@ jobs:
       - name: Build universal APK
         run: |
           ./gradlew --no-daemon :app:assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk SunGrab-universal-v3.0.0.apk
+          cp app/build/outputs/apk/debug/app-debug.apk SunGrab-universal-v3.0.1.apk
 
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v3.0.0 SunGrab-universal-v3.0.0.apk \
+          gh release create v3.0.1 SunGrab-universal-v3.0.1.apk \
             --repo "$GITHUB_REPOSITORY" \
-            --title "SunGrab-universal-v3.0.0" \
+            --title "SunGrab-universal-v3.0.1" \
+            --target "$GITHUB_SHA" \
             --generate-notes
