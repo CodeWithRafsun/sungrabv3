@@ -772,7 +772,7 @@ class SocialPlatformExtractors(private val client: OkHttpClient) {
     }
 
     // -------------------------------------------------------------------------
-    // X / Twitter (real computed syndication token + root video.variants support)
+    // X / Twitter (FxTwitter API + VxTwitter API + Syndication + OpenGraph fallback)
     // -------------------------------------------------------------------------
     fun extractXTwitter(url: String): MediaInfo {
         val tweetId = extractTweetId(url)
@@ -794,61 +794,42 @@ class SocialPlatformExtractors(private val client: OkHttpClient) {
                 engineNote = "Please paste a full X/Twitter post link containing /status/<id>."
             )
 
-        val tokens = listOf(computeTwitterSyndicationToken(tweetId), "0").distinct()
-        var title = "X / Twitter Post"
-        var fullText = ""
-        var uploader = "X User"
-        var uploadDate: String? = null
-        var thumb: String? = null
-        val formats = mutableListOf<MediaFormat>()
+        val state = XExtractAccumulator()
 
-        for (token in tokens) {
-            if (formats.isNotEmpty()) break
-            runCatching {
-                val req = Request.Builder()
-                    .url("https://cdn.syndication.twimg.com/tweet-result?id=$tweetId&lang=en&token=$token")
-                    .header("User-Agent", DESKTOP_CHROME_UA)
-                    .header("Accept", "application/json")
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val raw = resp.body?.string().orEmpty()
-                    if (raw.isBlank() || raw == "{}") return@use
-                    val json = JSONObject(raw)
-                    fullText = json.optString("text", "")
-                    if (fullText.isNotBlank()) title = fullText.take(120)
-                    val user = json.optJSONObject("user")
-                    val name = user?.optString("name").orEmpty()
-                    val handle = user?.optString("screen_name").orEmpty()
-                    if (name.isNotBlank() || handle.isNotBlank()) {
-                        uploader = if (handle.isNotBlank()) "$name (@$handle)".trim() else name
-                    }
-                    uploadDate = json.optString("created_at").take(10).ifBlank { null }
+        // 1. FxTwitter public JSON API (handles modern X links, multi-quality variants, GIFs, and quoted videos)
+        runCatching { fetchFromFxTwitter(tweetId, state) }
+            .onFailure { DiagnosticLogger.log("ERROR", "FxTwitter error: ${it.message}") }
 
-                    // 1. mediaDetails array
-                    val mediaDetails = json.optJSONArray("mediaDetails")
-                    if (mediaDetails != null) {
-                        for (i in 0 until mediaDetails.length()) {
-                            val media = mediaDetails.optJSONObject(i) ?: continue
-                            if (thumb == null) thumb = media.optString("media_url_https").ifBlank { null }
-                            val variants = media.optJSONObject("video_info")?.optJSONArray("variants") ?: continue
-                            parseXVariants(variants, "x_md_${i}", formats)
-                        }
-                    }
+        // 2. VxTwitter public JSON API fallback
+        if (state.formats.isEmpty()) {
+            runCatching { fetchFromVxTwitter(tweetId, state) }
+                .onFailure { DiagnosticLogger.log("ERROR", "VxTwitter error: ${it.message}") }
+        }
 
-                    // 2. Root video object (used by newer syndication responses)
-                    val rootVideo = json.optJSONObject("video")
-                    if (rootVideo != null) {
-                        if (thumb == null) thumb = rootVideo.optString("poster").ifBlank { null }
-                        rootVideo.optJSONArray("variants")?.let { parseXVariants(it, "x_v", formats) }
-                    }
-                }
-            }.onFailure {
-                DiagnosticLogger.log("ERROR", "X syndication error: ${it.message}")
+        // 3. Official X syndication widget fallback (checks mediaDetails, root video, and quoted_tweet)
+        if (state.formats.isEmpty()) {
+            val tokens = listOf(computeTwitterSyndicationToken(tweetId), "0").distinct()
+            for (token in tokens) {
+                if (state.formats.isNotEmpty()) break
+                runCatching { fetchFromXSyndication(tweetId, token, state) }
+                    .onFailure { DiagnosticLogger.log("ERROR", "X syndication error: ${it.message}") }
             }
         }
 
-        val sorted = formats
+        // 4. OpenGraph embed HTML fallback (fxtwitter / vxtwitter)
+        if (state.formats.isEmpty()) {
+            val embedPages = listOf(
+                "https://fxtwitter.com/i/status/$tweetId",
+                "https://vxtwitter.com/i/status/$tweetId"
+            )
+            for (pageUrl in embedPages) {
+                if (state.formats.isNotEmpty()) break
+                runCatching { fetchFromXEmbedHtml(pageUrl, state) }
+                    .onFailure { DiagnosticLogger.log("ERROR", "X embed HTML error: ${it.message}") }
+            }
+        }
+
+        val sorted = state.formats
             .distinctBy { it.url }
             .sortedWith(
                 compareByDescending<MediaFormat> { it.resolutionHeight ?: 0 }
@@ -858,35 +839,361 @@ class SocialPlatformExtractors(private val client: OkHttpClient) {
         return MediaInfo(
             id = tweetId,
             sourceUrl = url,
-            title = title,
-            description = fullText.ifBlank { "X / Twitter post metadata loaded directly on-device." },
-            uploader = uploader,
-            durationSeconds = null,
-            uploadDate = uploadDate,
-            viewCount = null,
-            thumbnailUrl = thumb,
+            title = state.title,
+            description = state.fullText.ifBlank { "X / Twitter post metadata loaded directly on-device." },
+            uploader = state.uploader,
+            durationSeconds = state.durationSeconds,
+            uploadDate = state.uploadDate,
+            viewCount = state.viewCount,
+            thumbnailUrl = state.thumb,
             sourceName = "X / Twitter",
             sourceType = SupportedSource.X_TWITTER,
             formats = sorted,
             subtitles = emptyList(),
             transcripts = emptyList(),
             engineNote = if (sorted.isNotEmpty()) {
-                "Ready to download: ${sorted.size} direct MP4 quality option(s) found."
+                "Ready to download: ${sorted.size} direct X / Twitter MP4 stream(s) found."
             } else {
-                "No downloadable MP4 video was exposed for this post (it may be protected, age-restricted, text/image-only, or require login)."
+                "No downloadable MP4 video was exposed for this post (it may be protected, age-restricted, deleted, text/image-only, or require login)."
             }
         )
+    }
+
+    private class XExtractAccumulator(
+        var title: String = "X / Twitter Post",
+        var fullText: String = "",
+        var uploader: String = "X User",
+        var uploadDate: String? = null,
+        var durationSeconds: Long? = null,
+        var viewCount: Long? = null,
+        var thumb: String? = null,
+        val formats: MutableList<MediaFormat> = mutableListOf()
+    )
+
+    private fun fetchFromFxTwitter(tweetId: String, state: XExtractAccumulator) {
+        val req = Request.Builder()
+            .url("https://api.fxtwitter.com/status/$tweetId")
+            .header("User-Agent", "SunGrab-Android/3.0 (CodeSun)")
+            .header("Accept", "application/json")
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                DiagnosticLogger.log("ERROR", "FxTwitter HTTP ${resp.code}")
+                return
+            }
+            val raw = resp.body?.string().orEmpty()
+            if (raw.isBlank()) return
+            val root = JSONObject(raw)
+            val tweet = root.optJSONObject("tweet") ?: return
+            parseFxTwitterTweetObject(tweet, state)
+            // If main tweet has no video, inspect quoted tweet media
+            if (state.formats.isEmpty()) {
+                tweet.optJSONObject("quote")?.let { quote ->
+                    parseFxTwitterTweetObject(quote, state, keepAuthor = true)
+                }
+            }
+        }
+    }
+
+    private fun parseFxTwitterTweetObject(
+        tweet: JSONObject,
+        state: XExtractAccumulator,
+        keepAuthor: Boolean = false
+    ) {
+        val text = tweet.optString("text", "").trim()
+        if (text.isNotBlank() && state.fullText.isBlank()) {
+            state.fullText = text
+            state.title = text.take(120)
+        }
+        if (!keepAuthor || state.uploader == "X User") {
+            val author = tweet.optJSONObject("author")
+            val name = author?.optString("name").orEmpty().trim()
+            val handle = author?.optString("screen_name").orEmpty().trim()
+            if (name.isNotBlank() || handle.isNotBlank()) {
+                state.uploader = if (handle.isNotBlank()) "$name (@$handle)".trim() else name
+            }
+        }
+        if (state.uploadDate == null) {
+            state.uploadDate = tweet.optString("created_at").take(16).ifBlank { null }
+        }
+        if (state.viewCount == null) {
+            state.viewCount = tweet.optLong("views", 0L).takeIf { it > 0L }
+        }
+
+        val media = tweet.optJSONObject("media") ?: return
+        val videos = media.optJSONArray("videos")
+        if (videos != null) {
+            for (i in 0 until videos.length()) {
+                val vid = videos.optJSONObject(i) ?: continue
+                if (state.thumb == null) {
+                    state.thumb = vid.optString("thumbnail_url").ifBlank { null }
+                }
+                if (state.durationSeconds == null) {
+                    val dur = vid.optDouble("duration", 0.0)
+                    if (dur > 0.0) state.durationSeconds = dur.toLong()
+                }
+                val variants = vid.optJSONArray("variants")
+                if (variants != null && variants.length() > 0) {
+                    parseXVariants(variants, "fx_v_$i", state.formats)
+                }
+                val formatsArr = vid.optJSONArray("formats")
+                if (formatsArr != null && formatsArr.length() > 0) {
+                    parseXVariants(formatsArr, "fx_f_$i", state.formats)
+                }
+                val directUrl = vid.optString("url").takeIf { it.startsWith("http") }
+                if (directUrl != null && (directUrl.contains(".mp4") || vid.optString("type").contains("video", true) || vid.optString("type").contains("gif", true))) {
+                    val h = vid.optInt("height", 0).takeIf { it > 0 }
+                    val w = vid.optInt("width", 0).takeIf { it > 0 }
+                    val resMatch = Regex("/(\\d+)x(\\d+)/").find(directUrl)
+                    val finalH = h ?: resMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+                    val quality = finalH?.let { "${it}p" } ?: "Best MP4"
+                    state.formats.add(
+                        MediaFormat(
+                            formatId = "fx_direct_$i",
+                            label = "$quality · MP4",
+                            container = "mp4",
+                            quality = quality,
+                            resolutionHeight = finalH,
+                            hasVideo = true,
+                            hasAudio = true,
+                            filesizeBytes = null,
+                            bitrateKbps = null,
+                            mimeType = "video/mp4",
+                            url = directUrl,
+                            codecNote = if (w != null && finalH != null) "${w}x${finalH} · Direct MP4" else "Direct MP4",
+                            requestUserAgent = DESKTOP_CHROME_UA,
+                            requestReferer = "https://x.com/"
+                        )
+                    )
+                }
+            }
+        }
+        // Fallback: check media.all array for video/gif entries
+        val allMedia = media.optJSONArray("all")
+        if (allMedia != null && state.formats.isEmpty()) {
+            for (i in 0 until allMedia.length()) {
+                val item = allMedia.optJSONObject(i) ?: continue
+                val type = item.optString("type").lowercase(Locale.ROOT)
+                if (type == "video" || type == "gif") {
+                    if (state.thumb == null) state.thumb = item.optString("thumbnail_url").ifBlank { null }
+                    item.optJSONArray("variants")?.let { parseXVariants(it, "fx_all_$i", state.formats) }
+                    val vUrl = item.optString("url").takeIf { it.startsWith("http") && it.contains(".mp4") }
+                    if (vUrl != null) {
+                        val h = item.optInt("height", 0).takeIf { it > 0 }
+                        state.formats.add(
+                            MediaFormat(
+                                formatId = "fx_all_direct_$i",
+                                label = "${h?.let { "${it}p" } ?: "MP4"} · MP4",
+                                container = "mp4",
+                                quality = h?.let { "${it}p" } ?: "MP4",
+                                resolutionHeight = h,
+                                hasVideo = true,
+                                hasAudio = true,
+                                filesizeBytes = null,
+                                bitrateKbps = null,
+                                mimeType = "video/mp4",
+                                url = vUrl,
+                                codecNote = if (type == "gif") "Animated GIF (MP4)" else "Direct MP4",
+                                requestUserAgent = DESKTOP_CHROME_UA,
+                                requestReferer = "https://x.com/"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun fetchFromVxTwitter(tweetId: String, state: XExtractAccumulator) {
+        val req = Request.Builder()
+            .url("https://api.vxtwitter.com/Twitter/status/$tweetId")
+            .header("User-Agent", "SunGrab-Android/3.0 (CodeSun)")
+            .header("Accept", "application/json")
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                DiagnosticLogger.log("ERROR", "VxTwitter HTTP ${resp.code}")
+                return
+            }
+            val raw = resp.body?.string().orEmpty()
+            if (raw.isBlank()) return
+            val json = JSONObject(raw)
+            parseVxTwitterJson(json, state)
+            if (state.formats.isEmpty()) {
+                json.optJSONObject("qrt")?.let { parseVxTwitterJson(it, state, keepAuthor = true) }
+            }
+        }
+    }
+
+    private fun parseVxTwitterJson(
+        json: JSONObject,
+        state: XExtractAccumulator,
+        keepAuthor: Boolean = false
+    ) {
+        val text = json.optString("text", "").trim()
+        if (text.isNotBlank() && state.fullText.isBlank()) {
+            state.fullText = text
+            state.title = text.take(120)
+        }
+        if (!keepAuthor || state.uploader == "X User") {
+            val name = json.optString("user_name").trim()
+            val handle = json.optString("user_screen_name").trim()
+            if (name.isNotBlank() || handle.isNotBlank()) {
+                state.uploader = if (handle.isNotBlank()) "$name (@$handle)".trim() else name
+            }
+        }
+        if (state.uploadDate == null) {
+            state.uploadDate = json.optString("date").take(16).ifBlank { null }
+        }
+        val mediaExtended = json.optJSONArray("media_extended") ?: return
+        for (i in 0 until mediaExtended.length()) {
+            val m = mediaExtended.optJSONObject(i) ?: continue
+            val type = m.optString("type").lowercase(Locale.ROOT)
+            val vUrl = m.optString("url").takeIf { it.startsWith("http") } ?: continue
+            if (type == "video" || type == "gif" || vUrl.contains(".mp4")) {
+                if (state.thumb == null) state.thumb = m.optString("thumbnail_url").ifBlank { null }
+                if (state.durationSeconds == null) {
+                    val durMs = m.optLong("duration_millis", 0L)
+                    if (durMs > 0L) state.durationSeconds = durMs / 1000L
+                }
+                val sizeObj = m.optJSONObject("size")
+                val h = sizeObj?.optInt("height", 0)?.takeIf { it > 0 }
+                    ?: Regex("/(\\d+)x(\\d+)/").find(vUrl)?.groupValues?.getOrNull(2)?.toIntOrNull()
+                val quality = h?.let { "${it}p" } ?: "MP4"
+                state.formats.add(
+                    MediaFormat(
+                        formatId = "vx_$i",
+                        label = "$quality · MP4",
+                        container = "mp4",
+                        quality = quality,
+                        resolutionHeight = h,
+                        hasVideo = true,
+                        hasAudio = true,
+                        filesizeBytes = null,
+                        bitrateKbps = null,
+                        mimeType = "video/mp4",
+                        url = vUrl,
+                        codecNote = if (type == "gif") "Animated GIF (MP4)" else "Direct MP4",
+                        requestUserAgent = DESKTOP_CHROME_UA,
+                        requestReferer = "https://x.com/"
+                    )
+                )
+            }
+        }
+    }
+
+    private fun fetchFromXSyndication(tweetId: String, token: String, state: XExtractAccumulator) {
+        val req = Request.Builder()
+            .url("https://cdn.syndication.twimg.com/tweet-result?id=$tweetId&lang=en&token=$token")
+            .header("User-Agent", DESKTOP_CHROME_UA)
+            .header("Accept", "application/json")
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return
+            val raw = resp.body?.string().orEmpty()
+            if (raw.isBlank() || raw == "{}") return
+            val json = JSONObject(raw)
+            parseSyndicationTweet(json, state)
+            if (state.formats.isEmpty()) {
+                json.optJSONObject("quoted_tweet")?.let { parseSyndicationTweet(it, state, keepAuthor = true) }
+            }
+        }
+    }
+
+    private fun parseSyndicationTweet(
+        json: JSONObject,
+        state: XExtractAccumulator,
+        keepAuthor: Boolean = false
+    ) {
+        val text = json.optString("text", "").trim()
+        if (text.isNotBlank() && state.fullText.isBlank()) {
+            state.fullText = text
+            state.title = text.take(120)
+        }
+        if (!keepAuthor || state.uploader == "X User") {
+            val user = json.optJSONObject("user")
+            val name = user?.optString("name").orEmpty().trim()
+            val handle = user?.optString("screen_name").orEmpty().trim()
+            if (name.isNotBlank() || handle.isNotBlank()) {
+                state.uploader = if (handle.isNotBlank()) "$name (@$handle)".trim() else name
+            }
+        }
+        if (state.uploadDate == null) {
+            state.uploadDate = json.optString("created_at").take(10).ifBlank { null }
+        }
+        val mediaDetails = json.optJSONArray("mediaDetails")
+        if (mediaDetails != null) {
+            for (i in 0 until mediaDetails.length()) {
+                val media = mediaDetails.optJSONObject(i) ?: continue
+                if (state.thumb == null) state.thumb = media.optString("media_url_https").ifBlank { null }
+                val variants = media.optJSONObject("video_info")?.optJSONArray("variants") ?: continue
+                parseXVariants(variants, "x_md_$i", state.formats)
+            }
+        }
+        val rootVideo = json.optJSONObject("video")
+        if (rootVideo != null) {
+            if (state.thumb == null) state.thumb = rootVideo.optString("poster").ifBlank { null }
+            rootVideo.optJSONArray("variants")?.let { parseXVariants(it, "x_v", state.formats) }
+        }
+    }
+
+    private fun fetchFromXEmbedHtml(pageUrl: String, state: XExtractAccumulator) {
+        val req = Request.Builder()
+            .url(pageUrl)
+            .header("User-Agent", "TelegramBot (like TwitterBot)")
+            .header("Accept", "text/html,application/xhtml+xml")
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return
+            val html = resp.body?.string().orEmpty()
+            if (state.title == "X / Twitter Post") {
+                extractMeta(html, "og:title")?.let { state.title = it.take(120) }
+            }
+            if (state.fullText.isBlank()) {
+                extractMeta(html, "og:description")?.let { state.fullText = it }
+            }
+            if (state.thumb == null) {
+                state.thumb = extractMeta(html, "og:image")
+            }
+            val videoUrl = extractMeta(html, "og:video:secure_url")
+                ?: extractMeta(html, "og:video:url")
+                ?: extractMeta(html, "og:video")
+                ?: extractMeta(html, "twitter:player:stream")
+            if (!videoUrl.isNullOrBlank() && videoUrl.startsWith("http") && videoUrl.contains(".mp4")) {
+                val clean = unescapeJsonUrl(videoUrl)
+                val h = Regex("/(\\d+)x(\\d+)/").find(clean)?.groupValues?.getOrNull(2)?.toIntOrNull()
+                state.formats.add(
+                    MediaFormat(
+                        formatId = "x_og",
+                        label = "${h?.let { "${it}p" } ?: "Source"} · MP4",
+                        container = "mp4",
+                        quality = h?.let { "${it}p" } ?: "Original",
+                        resolutionHeight = h,
+                        hasVideo = true,
+                        hasAudio = true,
+                        filesizeBytes = null,
+                        bitrateKbps = null,
+                        mimeType = "video/mp4",
+                        url = clean,
+                        codecNote = "Direct MP4",
+                        requestUserAgent = DESKTOP_CHROME_UA,
+                        requestReferer = "https://x.com/"
+                    )
+                )
+            }
+        }
     }
 
     private fun parseXVariants(variants: JSONArray, prefix: String, out: MutableList<MediaFormat>) {
         for (j in 0 until variants.length()) {
             val v = variants.optJSONObject(j) ?: continue
-            val contentType = v.optString("content_type").ifBlank { v.optString("type") }
+            val contentType = v.optString("content_type").ifBlank { v.optString("type") }.ifBlank { v.optString("container") }
             val vUrl = v.optString("url").ifBlank { v.optString("src") }.ifBlank { continue }
-            if (contentType.equals("video/mp4", ignoreCase = true) || vUrl.contains(".mp4")) {
+            if (contentType.contains("mp4", ignoreCase = true) || vUrl.contains(".mp4")) {
                 val bitrate = (v.optInt("bitrate", 0) / 1000).takeIf { it > 0 }
                 val resMatch = Regex("/(\\d+)x(\\d+)/").find(vUrl)
-                val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+                val h = v.optInt("height", 0).takeIf { it > 0 }
+                    ?: resMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
                 val quality = h?.let { "${it}p" } ?: bitrate?.let { "${it} kbps" } ?: "MP4"
                 out.add(
                     MediaFormat(

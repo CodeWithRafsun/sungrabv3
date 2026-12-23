@@ -47,6 +47,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.codesun.sungrab.SunGrabApplication
 import com.codesun.sungrab.domain.model.DownloadState
+import com.codesun.sungrab.presentation.AnalysisState
 import com.codesun.sungrab.presentation.SunGrabViewModel
 import com.codesun.sungrab.presentation.components.GlassBottomBar
 import com.codesun.sungrab.presentation.components.GlassNavDestination
@@ -393,15 +394,37 @@ private fun SunGrabMainShell(
                 }
             }
 
-            // Interactive sensor-reactive Panda companion ("SunBot")
+            // Interactive draggable sensor-reactive Panda companion ("SunBot")
             if (settings.showPandaMascot) {
                 val failedDownloadCount = downloads.count { it.state == DownloadState.FAILED }
+                val activeDownload = downloads.firstOrNull {
+                    it.state == DownloadState.DOWNLOADING ||
+                        it.state == DownloadState.MERGING ||
+                        it.state == DownloadState.PAUSED
+                }
                 PandaRobotCompanion(
                     engineInfo = engineInfo,
                     appUpdateInfo = appUpdateInfo,
                     activeDownloadsCount = activeDownloadCount,
                     failedDownloadsCount = failedDownloadCount,
                     availableStorageBytes = storageStats.availableBytes,
+                    totalStorageBytes = storageStats.totalBytes,
+                    isAnalyzing = analysisState is AnalysisState.Loading,
+                    activeDownload = activeDownload,
+                    currentUrlInput = urlInput,
+                    onPasteAndAnalyze = { url ->
+                        viewModel.updateUrlInput(url)
+                        navigateTo(SunGrabRoutes.HOME)
+                        viewModel.analyzeCurrentUrl()
+                    },
+                    onPauseDownload = viewModel::pauseDownload,
+                    onResumeDownload = viewModel::resumeDownload,
+                    onRetryFailed = {
+                        downloads.firstOrNull { it.state == DownloadState.FAILED }?.let {
+                            viewModel.retryDownload(it.id)
+                        }
+                        navigateTo(SunGrabRoutes.HOME)
+                    },
                     onCheckUpdates = {
                         viewModel.checkAppUpdates(silent = false)
                         viewModel.checkEngineUpdates()
@@ -410,9 +433,8 @@ private fun SunGrabMainShell(
                     onOpenSettings = { navigateTo(SunGrabRoutes.SETTINGS) },
                     onOpenAbout = { navigateTo(SunGrabRoutes.HELP) },
                     modifier = Modifier
-                        .align(Alignment.BottomEnd)
+                        .fillMaxSize()
                         .windowInsetsPadding(WindowInsets.navigationBars)
-                        .padding(end = 14.dp, bottom = 86.dp)
                 )
             }
 
